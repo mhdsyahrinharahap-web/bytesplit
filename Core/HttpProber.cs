@@ -11,6 +11,7 @@ public sealed record ProbeResult(
 
 public static class HttpProber
 {
+    private const string DefaultUserAgent = "ByteSplit/2.0";
     private static readonly HttpClient Client = CreateClient();
 
     private static HttpClient CreateClient()
@@ -20,16 +21,35 @@ public static class HttpProber
             AllowAutoRedirect = true,
             MaxAutomaticRedirections = 8,
             AutomaticDecompression = DecompressionMethods.None,
+            UseCookies = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             ConnectTimeout = TimeSpan.FromSeconds(20)
         };
 
-        var client = new HttpClient(handler)
+        return new HttpClient(handler)
         {
             Timeout = TimeSpan.FromSeconds(25)
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("ByteSplit/2.0");
-        return client;
+    }
+
+    public static void ApplySessionHeaders(
+        HttpRequestMessage req,
+        string? referrer,
+        string? userAgent,
+        string? cookie)
+    {
+        string effectiveUa = !string.IsNullOrWhiteSpace(userAgent) ? userAgent.Trim() : DefaultUserAgent;
+        req.Headers.TryAddWithoutValidation("User-Agent", effectiveUa);
+
+        if (!string.IsNullOrWhiteSpace(referrer))
+        {
+            req.Headers.TryAddWithoutValidation("Referer", referrer.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(cookie))
+        {
+            req.Headers.TryAddWithoutValidation("Cookie", cookie.Trim());
+        }
     }
 
     public static Uri ValidateHttpUrl(string? rawUrl)
@@ -46,7 +66,12 @@ public static class HttpProber
         return uri;
     }
 
-    public static async Task<ProbeResult> ProbeAsync(string rawUrl, CancellationToken ct)
+    public static async Task<ProbeResult> ProbeAsync(
+        string rawUrl,
+        CancellationToken ct,
+        string? referrer = null,
+        string? userAgent = null,
+        string? cookie = null)
     {
         Uri initialUri = ValidateHttpUrl(rawUrl);
 
@@ -54,6 +79,8 @@ public static class HttpProber
         try
         {
             using var headReq = new HttpRequestMessage(HttpMethod.Head, initialUri);
+            ApplySessionHeaders(headReq, referrer, userAgent, cookie);
+
             using var headRes = await Client.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
 
             if (headRes.IsSuccessStatusCode)
@@ -80,6 +107,7 @@ public static class HttpProber
         }
 
         using var getReq = new HttpRequestMessage(HttpMethod.Get, initialUri);
+        ApplySessionHeaders(getReq, referrer, userAgent, cookie);
         getReq.Headers.Range = new RangeHeaderValue(0, 0);
 
         using var getRes = await Client.SendAsync(getReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);

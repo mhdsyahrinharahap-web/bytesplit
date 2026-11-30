@@ -24,7 +24,8 @@ public enum GlyphKind
     AppWindow,
     Video,
     OtherFile,
-    CloudDownload
+    CloudDownload,
+    Globe
 }
 
 public static class FluentGlyphs
@@ -211,6 +212,15 @@ public static class FluentGlyphs
                 g.DrawLine(pen, cx, y + h * 0.44f, cx, y + h * 0.80f);
                 g.DrawLine(pen, x + w * 0.36f, y + h * 0.66f, cx, y + h * 0.80f);
                 g.DrawLine(pen, x + w * 0.64f, y + h * 0.66f, cx, y + h * 0.80f);
+                break;
+            }
+
+            case GlyphKind.Globe:
+            {
+                var globeRect = new RectangleF(x + w * 0.16f, y + h * 0.16f, w * 0.68f, h * 0.68f);
+                g.DrawEllipse(pen, globeRect);
+                g.DrawEllipse(pen, x + w * 0.34f, y + h * 0.16f, w * 0.32f, h * 0.68f);
+                g.DrawLine(pen, x + w * 0.18f, cy, x + w * 0.82f, cy);
                 break;
             }
         }

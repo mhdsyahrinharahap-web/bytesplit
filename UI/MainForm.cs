@@ -10,12 +10,16 @@ namespace ByteSplit.UI;
 public sealed class MainForm : Form
 {
     private const int WmClipboardUpdate = 0x031D;
+    private const int MaxPendingBrowserRequests = 10;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool AddClipboardFormatListener(IntPtr hwnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 
     private static readonly Font UiFont = new("Segoe UI", 9.5f);
     private static readonly Font UiBoldFont = new("Segoe UI", 9.5f, FontStyle.Bold);
@@ -39,6 +43,8 @@ public sealed class MainForm : Form
     private readonly NotifyIcon _trayIcon;
     private readonly ToolTip _toolTip;
     private readonly System.Windows.Forms.Timer _uiThrottleTimer;
+    private readonly CancellationTokenSource _pipeCts = new();
+    private readonly Queue<BrowserDownloadRequest> _pendingBrowserRequests = new();
 
     private readonly Panel _topBar;
     private readonly Panel _toolbarDivider1;
@@ -50,6 +56,7 @@ public sealed class MainForm : Form
     private readonly FluentCheckBox _chkClipboard;
     private readonly Label _lblLimit;
     private readonly FluentComboBox _cmbLimit;
+    private readonly FluentButton _btnBrowser;
     private readonly FluentButton _btnBaseFolder;
     private readonly FluentButton _btnTheme;
     private readonly FluentButton _btnAbout;
@@ -119,7 +126,7 @@ public sealed class MainForm : Form
         Icon = _appIcon;
         AutoScaleMode = AutoScaleMode.Dpi;
         MinimumSize = new Size(940, 620);
-        Size = new Size(1240, 700);
+        Size = new Size(1280, 700);
         StartPosition = FormStartPosition.CenterScreen;
         Font = UiFont;
         DoubleBuffered = true;
@@ -164,10 +171,12 @@ public sealed class MainForm : Form
         _cmbLimit.SetItems(SpeedPresets.Select(p => p.Label));
         _cmbLimit.SelectedIndex = 0;
 
+        _btnBrowser = new FluentButton { Text = "Integrasi Browser", Glyph = GlyphKind.Globe, Variant = FluentButtonVariant.Ghost, Height = 32 };
         _btnBaseFolder = new FluentButton { Text = "Folder Dasar", Glyph = GlyphKind.Folder, Variant = FluentButtonVariant.Ghost, Height = 32 };
         _btnTheme = new FluentButton { Text = "Tema", Glyph = GlyphKind.Moon, Variant = FluentButtonVariant.Ghost, Height = 32 };
         _btnAbout = new FluentButton { Text = "Tentang", Glyph = GlyphKind.Info, Variant = FluentButtonVariant.Ghost, Height = 32 };
 
+        _toolTip.SetToolTip(_btnBrowser, "Pengaturan Integrasi Ekstensi Browser");
         _toolTip.SetToolTip(_btnBaseFolder, "Ubah Folder Dasar Penyimpanan");
         _toolTip.SetToolTip(_btnTheme, "Ganti Tema (Terang / Gelap)");
         _toolTip.SetToolTip(_btnAbout, "Tentang ByteSplit");
@@ -175,11 +184,11 @@ public sealed class MainForm : Form
         _topBar.Controls.AddRange(new Control[]
         {
             _btnAdd, _toolbarDivider1, _btnPause, _btnResume, _btnRefreshLink, _btnRemove,
-            _chkClipboard, _lblLimit, _cmbLimit, _btnBaseFolder, _btnTheme, _btnAbout
+            _chkClipboard, _lblLimit, _cmbLimit, _btnBrowser, _btnBaseFolder, _btnTheme, _btnAbout
         });
         _topBar.Resize += (_, _) => LayoutToolbar();
 
-        // 2. Sidebar Kiri (100% Managed Double-Buffered Control — Bebas Kedip Saat Hover)
+        // 2. Sidebar Kiri
         _sidebarPanel = new Panel { Dock = DockStyle.Left, Width = 224 };
         _sidebarPanel.Paint += (_, e) =>
         {
@@ -346,7 +355,7 @@ public sealed class MainForm : Form
         ctxMenu.Items.Add("Perbarui Link", null, (_, _) => OpenRefreshDialog());
         ctxMenu.Items.Add("Salin URL", null, (_, _) => CopySelectedUrl());
         ctxMenu.Items.Add(new ToolStripSeparator());
-        ctxMenu.Items.Add("Hapus dari Daftar", null, async (_, _) => await RemoveSelectedAsync());
+        ctxMenu.Items.Add("Hapus...", null, async (_, _) => await RemoveSelectedAsync());
         _grid.ContextMenuStrip = ctxMenu;
 
         // System Tray
@@ -366,6 +375,11 @@ public sealed class MainForm : Form
 
         WireEvents();
         ApplyTheme(false);
+
+        // Aktifkan listener Named Pipe langsung sejak awal agar unduhan dari browser tidak tertinggal saat startup
+        _ = Task.Run(() => BrowserBridge.ListenPipeAsync(
+            req => SafeUiInvoke(() => HandleBridgeRequest(req)),
+            _pipeCts.Token));
     }
 
     protected override void OnLayout(LayoutEventArgs levent)
@@ -382,12 +396,22 @@ public sealed class MainForm : Form
         LayoutEmptyState();
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (WindowState == FormWindowState.Minimized)
+        {
+            TrimWorkingSetMemory();
+        }
+    }
+
     private void LayoutToolbar()
     {
         if (_topBar == null) return;
         int w = _topBar.ClientSize.Width;
         if (w <= 0) return;
 
+        _btnBrowser.CompactText = false;
         _btnBaseFolder.CompactText = false;
         _btnTheme.CompactText = false;
         _btnAbout.CompactText = false;
@@ -398,6 +422,7 @@ public sealed class MainForm : Form
         Size refreshSize = _btnRefreshLink.GetPreferredSize(Size.Empty);
         Size removeSize = _btnRemove.GetPreferredSize(Size.Empty);
 
+        Size browserFull = _btnBrowser.GetPreferredSize(Size.Empty);
         Size folderFull = _btnBaseFolder.GetPreferredSize(Size.Empty);
         Size themeFull = _btnTheme.GetPreferredSize(Size.Empty);
         Size aboutFull = _btnAbout.GetPreferredSize(Size.Empty);
@@ -405,9 +430,10 @@ public sealed class MainForm : Form
         int leftTotal = 14 + addSize.Width + 10 + _toolbarDivider1.Width + 10
                         + pauseSize.Width + 6 + resumeSize.Width + 6 + refreshSize.Width + 6 + removeSize.Width;
         int rightFullTotal = _chkClipboard.Width + 12 + _lblLimit.Width + 4 + _cmbLimit.Width + 12
-                             + folderFull.Width + 6 + themeFull.Width + 6 + aboutFull.Width + 14;
+                             + browserFull.Width + 6 + folderFull.Width + 6 + themeFull.Width + 6 + aboutFull.Width + 14;
 
         bool compactUtils = w < (leftTotal + rightFullTotal + 24);
+        _btnBrowser.CompactText = compactUtils;
         _btnBaseFolder.CompactText = compactUtils;
         _btnTheme.CompactText = compactUtils;
         _btnAbout.CompactText = compactUtils;
@@ -417,6 +443,7 @@ public sealed class MainForm : Form
         _btnResume.Size = resumeSize;
         _btnRefreshLink.Size = refreshSize;
         _btnRemove.Size = removeSize;
+        _btnBrowser.Size = _btnBrowser.GetPreferredSize(Size.Empty);
         _btnBaseFolder.Size = _btnBaseFolder.GetPreferredSize(Size.Empty);
         _btnTheme.Size = _btnTheme.GetPreferredSize(Size.Empty);
         _btnAbout.Size = _btnAbout.GetPreferredSize(Size.Empty);
@@ -453,6 +480,10 @@ public sealed class MainForm : Form
 
         rx -= _btnBaseFolder.Width;
         _btnBaseFolder.Location = new Point(rx, yCenter(_btnBaseFolder));
+        rx -= 6;
+
+        rx -= _btnBrowser.Width;
+        _btnBrowser.Location = new Point(rx, yCenter(_btnBrowser));
         rx -= 12;
 
         rx -= _cmbLimit.Width;
@@ -488,6 +519,7 @@ public sealed class MainForm : Form
             LayoutEmptyState();
             RefreshUi();
             _uiThrottleTimer.Start();
+            DrainPendingBrowserRequests();
         };
 
         _manager.TaskUpdated += _ => _uiDirty = true;
@@ -523,6 +555,22 @@ public sealed class MainForm : Form
             await _manager.SaveSettingsAsync();
         };
 
+        _btnBrowser.Click += (_, _) =>
+        {
+            if (_isDialogOpen) return;
+            _isDialogOpen = true;
+            try
+            {
+                using var dlg = new BrowserIntegrationForm(_palette, _appIcon);
+                dlg.ShowDialog(this);
+            }
+            finally
+            {
+                _isDialogOpen = false;
+                DrainPendingBrowserRequests();
+            }
+        };
+
         _btnBaseFolder.Click += async (_, _) =>
         {
             using var dlg = new FolderBrowserDialog { SelectedPath = _manager.Settings.DefaultOutputDir };
@@ -546,8 +594,18 @@ public sealed class MainForm : Form
 
         _btnAbout.Click += (_, _) =>
         {
-            using var about = new AboutForm(_palette, _appIcon, _appLogo);
-            about.ShowDialog(this);
+            if (_isDialogOpen) return;
+            _isDialogOpen = true;
+            try
+            {
+                using var about = new AboutForm(_palette, _appIcon, _appLogo);
+                about.ShowDialog(this);
+            }
+            finally
+            {
+                _isDialogOpen = false;
+                DrainPendingBrowserRequests();
+            }
         };
 
         _grid.SelectionChanged += (_, _) =>
@@ -606,12 +664,17 @@ public sealed class MainForm : Form
         };
 
         KeyPreview = true;
-        KeyDown += (_, e) =>
+        KeyDown += async (_, e) =>
         {
             if (e.Control && e.KeyCode == Keys.N)
             {
                 e.SuppressKeyPress = true;
                 OpenAddDialog(null, false);
+            }
+            else if (e.KeyCode == Keys.Delete && _selectedTaskId != null && !_isDialogOpen)
+            {
+                e.SuppressKeyPress = true;
+                await RemoveSelectedAsync();
             }
             else if (e.KeyCode == Keys.Escape && _selectedTaskId != null)
             {
@@ -648,7 +711,6 @@ public sealed class MainForm : Form
                         CategoryHelper.IsDirectDownloadUrl(text))
                     {
                         _lastClipboardUrl = text;
-                        RestoreFromTray();
                         OpenAddDialog(text, true);
                     }
                 }
@@ -667,17 +729,32 @@ public sealed class MainForm : Form
             {
                 e.Cancel = true;
                 Hide();
+                TrimWorkingSetMemory();
                 _trayIcon.ShowBalloonTip(2500, "ByteSplit", "Unduhan masih berjalan di latar belakang.", ToolTipIcon.Info);
                 return;
             }
         }
 
+        _pipeCts.Cancel();
+        _pipeCts.Dispose();
         _uiThrottleTimer.Stop();
         _trayIcon.Visible = false;
+        _trayIcon.Dispose();
         _toolTip.Dispose();
         _appLogo?.Dispose();
         await _manager.PauseAllAsync();
         base.OnFormClosing(e);
+    }
+
+    private static void TrimWorkingSetMemory()
+    {
+        try
+        {
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+        }
+        catch { }
     }
 
     private void SafeUiInvoke(Action action)
@@ -698,26 +775,57 @@ public sealed class MainForm : Form
     private async Task ExitApplicationAsync()
     {
         _forceExit = true;
+        _pipeCts.Cancel();
         _uiThrottleTimer.Stop();
         _trayIcon.Visible = false;
         await _manager.PauseAllAsync();
         Application.Exit();
     }
 
-    private void OpenAddDialog(string? prefillUrl, bool fromClipboard)
+    private void HandleBridgeRequest(BrowserDownloadRequest req)
+    {
+        if (string.Equals(req.Action, "show", StringComparison.OrdinalIgnoreCase))
+        {
+            RestoreFromTray();
+            return;
+        }
+
+        if (_pendingBrowserRequests.Count >= MaxPendingBrowserRequests)
+            return;
+
+        _lastClipboardUrl = req.Url;
+        _pendingBrowserRequests.Enqueue(req);
+        DrainPendingBrowserRequests();
+    }
+
+    private void DrainPendingBrowserRequests()
+    {
+        if (_isDialogOpen || _pendingBrowserRequests.Count == 0) return;
+
+        BrowserDownloadRequest next = _pendingBrowserRequests.Dequeue();
+        OpenAddDialog(next.Url, fromClipboard: false, browserRequest: next);
+    }
+
+    private void OpenAddDialog(string? prefillUrl, bool fromClipboard, BrowserDownloadRequest? browserRequest = null)
     {
         if (_isDialogOpen) return;
         _isDialogOpen = true;
         try
         {
+            bool isMinimizedOrHidden = !Visible || WindowState == FormWindowState.Minimized;
+            bool forceTopPopup = isMinimizedOrHidden || browserRequest != null || fromClipboard;
+
             using var dlg = new AddDownloadForm(
                 _manager.Settings.DefaultOutputDir,
                 prefillUrl,
                 fromClipboard,
                 _palette,
-                _appIcon);
+                _appIcon,
+                browserRequest,
+                standalonePopup: forceTopPopup);
 
-            if (dlg.ShowDialog(this) == DialogResult.OK)
+            DialogResult res = forceTopPopup ? dlg.ShowDialog() : dlg.ShowDialog(this);
+            if (res == DialogResult.OK)
             {
                 try
                 {
@@ -726,27 +834,40 @@ public sealed class MainForm : Form
                         dlg.ResultCustomName,
                         dlg.ResultFolder,
                         dlg.ResultConnections,
-                        dlg.ResultAutoCategorize);
+                        dlg.ResultAutoCategorize,
+                        dlg.ResultReferrer,
+                        dlg.ResultUserAgent,
+                        dlg.ResultCookie,
+                        dlg.ResultStartImmediately);
 
                     _selectedTaskId = task.Id;
                     RefreshUi();
+
+                    if (isMinimizedOrHidden)
+                    {
+                        string statusMsg = dlg.ResultStartImmediately
+                            ? $"Mengunduh: {task.FileName ?? task.Url}"
+                            : $"Ditambahkan ke antrean: {task.FileName ?? task.Url}";
+                        _trayIcon.ShowBalloonTip(2500, "ByteSplit", statusMsg, ToolTipIcon.Info);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, ex.Message, "Gagal Menambah Unduhan", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(ex.Message, "Gagal Menambah Unduhan", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
         }
         finally
         {
             _isDialogOpen = false;
+            DrainPendingBrowserRequests();
         }
     }
 
     private void OpenRefreshDialog()
     {
         DownloadTaskItem? task = GetSelectedTask();
-        if (task == null || task.Status is not ("paused" or "error"))
+        if (task == null || task.Status is not ("paused" or "error") || _isDialogOpen)
             return;
 
         _isDialogOpen = true;
@@ -773,6 +894,7 @@ public sealed class MainForm : Form
         finally
         {
             _isDialogOpen = false;
+            DrainPendingBrowserRequests();
         }
     }
 
@@ -796,10 +918,43 @@ public sealed class MainForm : Form
     private async Task RemoveSelectedAsync()
     {
         var task = GetSelectedTask();
-        if (task == null) return;
-        await _manager.RemoveDownloadAsync(task.Id, false);
-        _selectedTaskId = null;
-        RefreshUi();
+        if (task == null || _isDialogOpen) return;
+
+        bool canDeleteCompleted = task.Status == "completed" &&
+                                  !string.IsNullOrEmpty(task.DestPath) &&
+                                  File.Exists(task.DestPath);
+
+        _isDialogOpen = true;
+        bool confirmed = false;
+        bool deleteDiskFile = false;
+        try
+        {
+            using var dlg = new ConfirmRemoveForm(
+                task.FileName ?? task.Url,
+                task.Status == "completed",
+                canDeleteCompleted,
+                _palette,
+                _appIcon);
+
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+            {
+                confirmed = true;
+                deleteDiskFile = dlg.DeleteDiskFile;
+            }
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+
+        if (confirmed)
+        {
+            await _manager.RemoveDownloadAsync(task.Id, deleteDiskFile);
+            _selectedTaskId = null;
+            RefreshUi();
+        }
+
+        DrainPendingBrowserRequests();
     }
 
     private void CopySelectedUrl()
@@ -1001,14 +1156,14 @@ public sealed class MainForm : Form
             ? $"{activeChunks}/{totalChunks} koneksi"
             : $"{totalChunks} koneksi";
         string etaPart = (task.Status == "downloading" && task.EtaSec is > 0)
-            ? $"  •  Sisa {FormatEta(task.EtaSec.Value)}"
+            ? $"  \u2022  Sisa {FormatEta(task.EtaSec.Value)}"
             : string.Empty;
         string errPart = (task.Status == "error" && !string.IsNullOrEmpty(task.Error))
-            ? $"  •  {task.Error}"
+            ? $"  \u2022  {task.Error}"
             : string.Empty;
 
         _lblDetailTitle.Text = task.FileName ?? task.Url;
-        _lblDetailMeta.Text = $"{FormatStatus(task.Status)} ({pct}%)  •  {connPart}{etaPart}{errPart}";
+        _lblDetailMeta.Text = $"{FormatStatus(task.Status)} ({pct}%)  \u2022  {connPart}{etaPart}{errPart}";
         _lblDetailUrl.Text = task.Url;
         _segmentBar.SetData(task.Chunks, pct, _palette);
     }
@@ -1027,7 +1182,7 @@ public sealed class MainForm : Form
 
         TextRenderer.DrawText(g, "ByteSplit", BrandTitleFont, new Point(textLeft, 13), _palette.Text, TextFormatFlags.NoPadding);
 
-        string verText = "v2.0.0-beta.1";
+        string verText = "v2.0.0-beta.2";
         Size verSize = TextRenderer.MeasureText(verText, BrandBadgeFont, Size.Empty, TextFormatFlags.NoPadding);
         var verRect = new Rectangle(textLeft, 36, verSize.Width + 10, 18);
         using (GraphicsPath badgePath = ThemePalette.CreateRoundedRect(verRect, 5))
@@ -1179,6 +1334,7 @@ public sealed class MainForm : Form
         _chkClipboard.ApplyPalette(_palette);
         _lblLimit.ForeColor = _palette.TextSecondary;
         _cmbLimit.ApplyPalette(_palette);
+        _btnBrowser.ApplyPalette(_palette);
         _btnBaseFolder.ApplyPalette(_palette);
         _btnTheme.Glyph = dark ? GlyphKind.Sun : GlyphKind.Moon;
         _btnTheme.ApplyPalette(_palette);
@@ -1280,6 +1436,99 @@ public sealed class MainForm : Form
     };
 
     private sealed record RowMeta(string TaskId, string Status, int Percent, string Category);
+
+    private sealed class ConfirmRemoveForm : Form
+    {
+        private readonly ThemePalette _palette;
+        private readonly FluentCheckBox? _chkDeleteDisk;
+
+        public bool DeleteDiskFile => _chkDeleteDisk?.Checked ?? false;
+
+        public ConfirmRemoveForm(string displayName, bool isCompleted, bool canDeleteDiskFile, ThemePalette palette, Icon appIcon)
+        {
+            _palette = palette;
+
+            Text = "Hapus Unduhan";
+            Icon = appIcon;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = UiFont;
+            BackColor = _palette.Surface;
+            ForeColor = _palette.Text;
+
+            var lblTitle = new Label
+            {
+                Text = $"Hapus \"{displayName}\" dari daftar unduhan?",
+                Location = new Point(20, 18),
+                Size = new Size(400, 42),
+                Font = UiBoldFont,
+                AutoEllipsis = true
+            };
+            Controls.Add(lblTitle);
+
+            int y = 66;
+            if (canDeleteDiskFile)
+            {
+                _chkDeleteDisk = new FluentCheckBox
+                {
+                    Text = "Hapus juga berkas hasil unduhan dari disk",
+                    Location = new Point(20, y),
+                    Checked = false
+                };
+                _chkDeleteDisk.ApplyPalette(_palette);
+                Controls.Add(_chkDeleteDisk);
+                y += 42;
+            }
+            else if (!isCompleted)
+            {
+                var lblNote = new Label
+                {
+                    Text = "Berkas sementara (.bytesplit.part) yang belum selesai akan ikut dihapus.",
+                    Location = new Point(20, y),
+                    Size = new Size(400, 34),
+                    ForeColor = _palette.TextSecondary
+                };
+                Controls.Add(lblNote);
+                y += 42;
+            }
+
+            var btnConfirm = new FluentButton
+            {
+                Text = "Hapus",
+                Glyph = GlyphKind.Trash,
+                Variant = FluentButtonVariant.DangerGhost,
+                DialogResult = DialogResult.OK,
+                Font = UiBoldFont,
+                Height = 34
+            };
+            btnConfirm.ApplyPalette(_palette);
+            btnConfirm.Size = btnConfirm.GetPreferredSize(Size.Empty);
+            btnConfirm.Location = new Point(420 - btnConfirm.Width, y);
+
+            var btnCancel = new FluentButton
+            {
+                Text = "Batal",
+                Variant = FluentButtonVariant.Secondary,
+                DialogResult = DialogResult.Cancel,
+                Height = 34
+            };
+            btnCancel.ApplyPalette(_palette);
+            btnCancel.Size = btnCancel.GetPreferredSize(Size.Empty);
+            btnCancel.Location = new Point(btnConfirm.Left - btnCancel.Width - 8, y);
+
+            ClientSize = new Size(440, btnConfirm.Bottom + 20);
+            Controls.AddRange(new Control[] { btnCancel, btnConfirm });
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ThemePalette.ApplyWindowChrome(Handle, _palette.IsDark);
+        }
+    }
 
     private sealed class SidebarNavControl : Control
     {
@@ -1552,7 +1801,7 @@ public sealed class MainForm : Form
             TextRenderer.DrawText(g, "Belum ada unduhan di daftar ini", EmptyTitleFont, titleRect, _palette.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
             var subRect = new Rectangle(24, cy + 5, Math.Max(40, Width - 48), 22);
-            TextRenderer.DrawText(g, "Klik '+ Tambah URL' untuk memulai atau salin tautan unduhan dari browser.", GridCellFont, subRect, _palette.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "Klik '+ Tambah URL' untuk memulai atau tangkap unduhan langsung dari browser.", GridCellFont, subRect, _palette.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
     }
 }

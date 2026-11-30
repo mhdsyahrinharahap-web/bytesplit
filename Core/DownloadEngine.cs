@@ -23,17 +23,16 @@ public static class DownloadEngine
             AllowAutoRedirect = true,
             MaxAutomaticRedirections = 8,
             AutomaticDecompression = DecompressionMethods.None,
+            UseCookies = false,
             MaxConnectionsPerServer = 32,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             ConnectTimeout = TimeSpan.FromSeconds(20)
         };
 
-        var client = new HttpClient(handler)
+        return new HttpClient(handler)
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("ByteSplit/2.0");
-        return client;
     }
 
     private static List<ChunkInfo> BuildChunks(long totalSize, int requestedConnections, bool supportsRange)
@@ -109,6 +108,9 @@ public static class DownloadEngine
 
     private static async Task DownloadChunkAsync(
         string url,
+        string? referrer,
+        string? userAgent,
+        string? cookie,
         ChunkInfo chunk,
         bool useRange,
         int totalChunks,
@@ -150,6 +152,7 @@ public static class DownloadEngine
 
             chunk.Status = "downloading";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            HttpProber.ApplySessionHeaders(req, referrer, userAgent, cookie);
             if (useRange)
             {
                 req.Headers.Range = new RangeHeaderValue(currentPos, chunk.End);
@@ -318,7 +321,13 @@ public static class DownloadEngine
                 task.Status = "probing";
                 Notify(true);
 
-                ProbeResult meta = await HttpProber.ProbeAsync(task.Url, ct).ConfigureAwait(false);
+                ProbeResult meta = await HttpProber.ProbeAsync(
+                    task.Url,
+                    ct,
+                    task.Referrer,
+                    task.UserAgent,
+                    task.Cookie).ConfigureAwait(false);
+
                 if (task.TotalSize > 0 && meta.TotalSize > 0 && meta.TotalSize != task.TotalSize)
                 {
                     throw new InvalidOperationException("Ukuran file pada link baru berbeda dengan unduhan sebelumnya.");
@@ -333,7 +342,12 @@ public static class DownloadEngine
                 task.Status = "probing";
                 Notify(true);
 
-                ProbeResult meta = await HttpProber.ProbeAsync(task.Url, ct).ConfigureAwait(false);
+                ProbeResult meta = await HttpProber.ProbeAsync(
+                    task.Url,
+                    ct,
+                    task.Referrer,
+                    task.UserAgent,
+                    task.Cookie).ConfigureAwait(false);
 
                 string targetName = meta.FileName;
                 if (!string.IsNullOrWhiteSpace(task.CustomFileName))
@@ -420,6 +434,9 @@ public static class DownloadEngine
                         {
                             await DownloadChunkAsync(
                                 task.FinalUrl!,
+                                task.Referrer,
+                                task.UserAgent,
+                                task.Cookie,
                                 chunk,
                                 useRange,
                                 task.Chunks.Count,

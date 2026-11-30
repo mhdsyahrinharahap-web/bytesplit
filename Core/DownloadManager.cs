@@ -46,6 +46,12 @@ public sealed class DownloadManager
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Downloads");
 
+        if (!CanEnsureDir(fallbackDownloads))
+        {
+            fallbackDownloads = Path.Combine(_dataDir, "Downloads");
+            Directory.CreateDirectory(fallbackDownloads);
+        }
+
         Settings = new AppSettings { DefaultOutputDir = fallbackDownloads };
         bool needsSave = false;
 
@@ -75,7 +81,6 @@ public sealed class DownloadManager
             needsSave = true;
         }
 
-        Directory.CreateDirectory(Settings.DefaultOutputDir);
         Limiter.SetLimit(Settings.SpeedLimitBps);
 
         if (needsSave)
@@ -100,12 +105,17 @@ public sealed class DownloadManager
     public async Task SaveSettingsAsync()
     {
         await _persistLock.WaitAsync().ConfigureAwait(false);
+        string tmp = $"{_settingsFile}.tmp";
         try
         {
+            Directory.CreateDirectory(_dataDir);
             string json = JsonSerializer.Serialize(Settings, JsonOptions);
-            string tmp = $"{_settingsFile}.tmp";
             await File.WriteAllTextAsync(tmp, json).ConfigureAwait(false);
             File.Move(tmp, _settingsFile, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
         finally
         {
@@ -127,6 +137,9 @@ public sealed class DownloadManager
 
             foreach (var item in list)
             {
+                if (string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.Url))
+                    continue;
+
                 item.Category = CategoryHelper.NormalizeCategory(item.Category);
                 if (item.Status is "downloading" or "probing" or "queued")
                 {
@@ -143,15 +156,19 @@ public sealed class DownloadManager
     public async Task PersistTasksAsync()
     {
         await _persistLock.WaitAsync().ConfigureAwait(false);
+        string tmp = $"{_tasksFile}.tmp";
         try
         {
+            Directory.CreateDirectory(_dataDir);
             var snapshot = _tasks.Values.OrderByDescending(t => t.CreatedAt).ToList();
             string json = JsonSerializer.Serialize(snapshot, JsonOptions);
-            string tmp = $"{_tasksFile}.tmp";
             await File.WriteAllTextAsync(tmp, json).ConfigureAwait(false);
             File.Move(tmp, _tasksFile, overwrite: true);
         }
-        catch { }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
         finally
         {
             _persistLock.Release();
@@ -173,7 +190,11 @@ public sealed class DownloadManager
         string? customFileName,
         string? outputDir,
         int connections,
-        bool autoCategorize)
+        bool autoCategorize,
+        string? referrer = null,
+        string? userAgent = null,
+        string? cookie = null,
+        bool startImmediately = true)
     {
         Uri validUri = HttpProber.ValidateHttpUrl(url);
         string chosenBase = !string.IsNullOrWhiteSpace(outputDir) && CanEnsureDir(outputDir.Trim())
@@ -189,21 +210,37 @@ public sealed class DownloadManager
             Url = validUri.ToString(),
             FileName = safeCustom,
             CustomFileName = safeCustom,
+            Referrer = string.IsNullOrWhiteSpace(referrer) ? null : referrer.Trim(),
+            UserAgent = string.IsNullOrWhiteSpace(userAgent) ? null : userAgent.Trim(),
+            Cookie = string.IsNullOrWhiteSpace(cookie) ? null : cookie.Trim(),
             Category = CategoryHelper.DetectCategory(safeCustom ?? validUri.ToString()),
             OutputDir = chosenBase,
             BaseOutputDir = chosenBase,
             Connections = Math.Clamp(connections, 1, 16),
             AutoCategorize = autoCategorize,
-            Status = "queued"
+            Status = startImmediately ? "queued" : "paused"
         };
 
         _tasks[task.Id] = task;
-        Launch(task);
+        if (startImmediately)
+        {
+            Launch(task);
+        }
+        else
+        {
+            _ = PersistTasksAsync();
+        }
+
         ListChanged?.Invoke();
         return task;
     }
 
-    public void RefreshLink(string id, string newUrl)
+    public void RefreshLink(
+        string id,
+        string newUrl,
+        string? referrer = null,
+        string? userAgent = null,
+        string? cookie = null)
     {
         if (!_tasks.TryGetValue(id, out var task))
             throw new InvalidOperationException("Tugas unduhan tidak ditemukan.");
@@ -215,6 +252,9 @@ public sealed class DownloadManager
         Uri validUri = HttpProber.ValidateHttpUrl(newUrl);
         task.Url = validUri.ToString();
         task.FinalUrl = null;
+        if (!string.IsNullOrWhiteSpace(referrer)) task.Referrer = referrer.Trim();
+        if (!string.IsNullOrWhiteSpace(userAgent)) task.UserAgent = userAgent.Trim();
+        if (!string.IsNullOrWhiteSpace(cookie)) task.Cookie = cookie.Trim();
         task.Error = null;
         task.SpeedBps = 0;
         task.EtaSec = null;
@@ -247,6 +287,13 @@ public sealed class DownloadManager
                     () => runner.IsCanceled,
                     cts.Token).ConfigureAwait(false);
             }
+            catch (Exception ex)
+            {
+                task.Status = "error";
+                task.Error = ex.Message;
+                task.SpeedBps = 0;
+                task.EtaSec = null;
+            }
             finally
             {
                 _active.TryRemove(task.Id, out _);
@@ -265,9 +312,13 @@ public sealed class DownloadManager
     {
         if (_active.TryGetValue(id, out var runner))
         {
-            runner.Cts.Cancel();
-            if (runner.WorkTask != null)
-                await runner.WorkTask.ConfigureAwait(false);
+            try
+            {
+                runner.Cts.Cancel();
+                if (runner.WorkTask != null)
+                    await runner.WorkTask.ConfigureAwait(false);
+            }
+            catch { }
         }
     }
 
@@ -288,10 +339,14 @@ public sealed class DownloadManager
 
         if (_active.TryGetValue(id, out var runner))
         {
-            runner.IsCanceled = true;
-            runner.Cts.Cancel();
-            if (runner.WorkTask != null)
-                await runner.WorkTask.ConfigureAwait(false);
+            try
+            {
+                runner.IsCanceled = true;
+                runner.Cts.Cancel();
+                if (runner.WorkTask != null)
+                    await runner.WorkTask.ConfigureAwait(false);
+            }
+            catch { }
         }
         else if (task.Status != "completed" && !string.IsNullOrEmpty(task.TempPath))
         {
@@ -313,9 +368,15 @@ public sealed class DownloadManager
         var runners = _active.Values.ToList();
         foreach (var r in runners)
         {
-            r.Cts.Cancel();
+            try { r.Cts.Cancel(); } catch { }
         }
-        await Task.WhenAll(runners.Where(r => r.WorkTask != null).Select(r => r.WorkTask!)).ConfigureAwait(false);
+
+        try
+        {
+            await Task.WhenAll(runners.Where(r => r.WorkTask != null).Select(r => r.WorkTask!)).ConfigureAwait(false);
+        }
+        catch { }
+
         await PersistTasksAsync().ConfigureAwait(false);
     }
 

@@ -9,6 +9,9 @@ public sealed class DownloadTaskItem
     public string? FinalUrl { get; set; }
     public string? FileName { get; set; }
     public string? CustomFileName { get; set; }
+    public string? Referrer { get; set; }
+    public string? UserAgent { get; set; }
+    public string? Cookie { get; set; }
     public string Category { get; set; } = "Other";
     public string OutputDir { get; set; } = string.Empty;
     public string? BaseOutputDir { get; set; }

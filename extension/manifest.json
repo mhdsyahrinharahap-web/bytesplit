@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "ByteSplit Download Manager Integration",
+  "version": "2.0.0",
+  "description": "Menangkap unduhan dari browser dan meneruskannya ke ByteSplit secara otomatis.",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "nativeMessaging",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ByteSplit Integration"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

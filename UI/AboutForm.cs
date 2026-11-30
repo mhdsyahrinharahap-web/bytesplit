@@ -41,7 +41,7 @@ public sealed class AboutForm : Form
 
         var lblVersion = new Label
         {
-            Text = "Versi v2.0.0-beta.1  •  Native Windows (.NET 8)",
+            Text = "Versi v2.0.0-beta.2",
             Location = new Point(84, 48),
             AutoSize = true,
             ForeColor = _palette.Primary,

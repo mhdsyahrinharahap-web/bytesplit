@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,58 +13,47 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout source code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
+      - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Generate build/icon.ico from build/icon.png
+      - name: Publish Portable EXE (Self-Contained Compressed)
+        run: >
+          dotnet publish ByteSplit.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -o publish/portable
+
+      - name: Publish Lite EXE (Framework-Dependent)
+        run: >
+          dotnet publish ByteSplit.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -p:PublishSingleFile=true
+          -p:DebugType=none
+          -p:DebugSymbols=false
+          -o publish/lite
+
+      - name: Prepare Release Assets
         shell: pwsh
         run: |
-          if (Test-Path "build/icon.png") {
-            $pngBytes = [System.IO.File]::ReadAllBytes("build/icon.png")
-            $ms = New-Object System.IO.MemoryStream
-            $bw = New-Object System.IO.BinaryWriter($ms)
-            $bw.Write([uint16]0)
-            $bw.Write([uint16]1)
-            $bw.Write([uint16]1)
-            $bw.Write([byte]0)
-            $bw.Write([byte]0)
-            $bw.Write([byte]0)
-            $bw.Write([byte]0)
-            $bw.Write([uint16]1)
-            $bw.Write([uint16]32)
-            $bw.Write([uint32]$pngBytes.Length)
-            $bw.Write([uint32]22)
-            $bw.Write($pngBytes)
-            $bw.Flush()
-            [System.IO.File]::WriteAllBytes("build/icon.ico", $ms.ToArray())
-            $bw.Dispose()
-            $ms.Dispose()
-          }
-
-      - name: Publish Portable Single-File EXE
-        run: |
-          dotnet publish ByteSplit.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish/portable
-
-      - name: Publish Lightweight Framework-Dependent EXE
-        run: |
-          dotnet publish ByteSplit.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish/lite
-
-      - name: Package Release Artifacts
-        shell: pwsh
-        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
           $tag = "${{ github.ref_name }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v2.0.0" }
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item "publish/portable/ByteSplit.exe" "release-assets/ByteSplit-$tag-win-x64-portable.exe"
-          Copy-Item "publish/lite/ByteSplit.exe" "release-assets/ByteSplit-$tag-win-x64-lite.exe"
+          Copy-Item "publish/portable/ByteSplit.exe" "release/ByteSplit-$tag-win-x64-portable.exe"
+          Copy-Item "publish/lite/ByteSplit.exe" "release/ByteSplit-$tag-win-x64-lite.exe"
+          Get-ChildItem release | Select-Object Name, @{Name="SizeMB";Expression={[math]::Round($_.Length / 1MB, 2)}}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/*
-          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release/ByteSplit-${{ github.ref_name }}-win-x64-portable.exe
+            release/ByteSplit-${{ github.ref_name }}-win-x64-lite.exe
